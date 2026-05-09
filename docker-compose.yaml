@@ -1,0 +1,51 @@
+services:
+  api:
+    container_name: optitruck_api
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    volumes:
+      - './src:/app/src'
+    depends_on:
+      - postgres_db
+      - redis
+
+  postgres_db:
+    container_name: optitruck-postgres
+    image: postgres
+    ports:
+      - "5433:5432"
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=root
+      - POSTGRES_DB=optitruck_db
+    volumes:
+      - postgres_data:/var/lib/postgresql
+
+  redis:
+    container_name: optitruck-redis
+    image: redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+
+  redis-insight:
+    container_name: optitruck-redis-insight
+    image: redis/redisinsight:latest
+    ports:
+      - "5540:5540"
+    volumes:
+      - redis-insight-data:/data
+    depends_on:
+      - redis
+
+volumes:
+  postgres_data:
+  redis_data:
+  redis-insight-data:

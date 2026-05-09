@@ -1,0 +1,6 @@
+algorithm,avg_volume_utilization_pct,min_utilization_pct,max_utilization_pct,avg_items_placed_pct,avg_execution_time_ms,problems_tested
+"greedy",40.73,10.04,58.04,58.65,810.6,100
+"BLF",75.62,60.62,82.21,63.47,1.74,100
+"Extreme Point",74.11,68.77,80.5,70.33,3010.57,100
+"h1",62.06,49.6,76.67,41.12,0.14,100
+"GRASP/VND",81.64,76.88,87.66,90.8,826.06,100
