@@ -10,42 +10,39 @@
 //   - Hopper (2000) — 2D Bottom-Left-Fill (added the slide refinement)
 //   - Karabulut & İnceoğlu (2004) — 3D Deepest-Bottom-Left-Fill
 //
-// Paper's Alg. 1 (DBLF), in plain English:
-//   For each box (pre-sorted):
-//     For each empty position (in deepest-bottom-left sorted order):
-//       Check that box fits at this position (size + no intersection)
-//       If it fits:
-//         Place the box, then SLIDE it iteratively toward DBL
-//         Update the position list, prune unnecessary positions, re-sort
-//         Move on to next box
+// ALGORITHM (paper Algorithm 1, DBLF):
+//   Sort items by volume descending
+//   Initialize: one empty space = entire truck
+//   For each item:
+//     Sort empty spaces by DBL order (z asc, y asc, x asc)
+//     For each empty space in order:
+//       If item fits in space (w ≤ space.w, h ≤ space.h, d ≤ space.d):
+//         Place item at space's DBL corner
+//         Apply slide refinement (z → y → x, iterate until stable)
+//         Check 75% support at final slid position
+//         If passes: commit, update empty spaces, move to next item
+//     If no space fits: item is unplaced
 //
-// What we implement here is the **DBLF heuristic itself**, not the hybrid
-// GA wrapper. The paper compares its hybrid GA against multiple sort-based
-// heuristics (Tables 2-4 in the paper); "Heuristic: Sorted by Volume" is
-// one of those baselines, and that's what we use as our feed order. The
-// outer GA wrapper is left as future work.
+// EMPTY-VOLUME REPRESENTATION:
+//   The bin state is maintained as a list of maximal empty rectangular
+//   spaces (EmptySpace). When an item is placed, all overlapping empty
+//   spaces are split into up to 6 sub-spaces along the item's six faces.
+//   Dominated spaces (fully contained within another space) are pruned
+//   after each split to keep the list compact.
 //
-// OptiTruck adaptation (single-truck, validators downstream):
-//   - No rotation: paper §5 explicitly states "the boxes are not allowed to
-//     rotate." We honor this. The Karabulut & İnceoğlu DBLF algorithm is a
-//     no-rotation algorithm by specification, same as H1 (Martello et al.
-//     2000). Two of OptiTruck's five algorithms therefore run without
-//     rotation by paper specification, which is itself an algorithmic
-//     property worth comparing — see Chapter 4 / Chapter 7 thesis discussion.
-//   - No support / fragility / stackability / weight cap inside the
-//     algorithm. The paper has none of these. Our worker runs validators
-//     (validateLifo, validateSupport, validateFragility, validateCog)
-//     on the result post-hoc and reports pass/fail flags — that's where
-//     OptiTruck practical constraints live.
-//   - No LIFO segmentation here. If/when needed in production, it should
-//     live in a shared multi-stop orchestrator that wraps any algorithm,
-//     not embedded in BLF specifically.
+//   This is the representation described in Karabulut & İnceoğlu (2004),
+//   replacing the prior corner-point approach from de Castro Silva (2003).
 //
-// Empty-region representation note:
-//   Paper uses "empty volumes" (maximal empty 3D regions). We use corner
-//   points (de Castro Silva 2003 representation). Functionally equivalent
-//   for placement decisions, and consistent with our greedy-search
-//   implementation.
+// ADAPTATIONS (not in paper, documented in thesis Chapter 3):
+//   1. LIFO sort: items sorted by stopIndex DESC first, then volume DESC
+//      within the same stop. Ensures last-delivery items are placed deepest.
+//   2. Support check: 75% base support threshold applied at the final
+//      slid position. The paper has no support constraint.
+//   3. No rotation: paper §5 explicitly states boxes are not rotated.
+//
+// NOTE ON BENCHMARKS:
+//   Switching from corner points to empty volumes may change OR-Library
+//   results. Re-run benchmarks (scripts/benchmark.ts) after this update.
 // =============================================================================
 
 import { ShipmentItems } from 'src/shipments/entities/shipment_items.entity';
@@ -54,10 +51,15 @@ import { isSufficientlySupported } from './utils/support.util';
 
 // ----- Internal types --------------------------------------------------------
 
-interface CornerPoint {
-  x_coordinate: number;
-  y_coordinate: number;
-  z_coordinate: number;
+// One maximal empty rectangular space in the bin.
+// Origin is the DBL (Deepest-Bottom-Left) corner of the space.
+interface EmptySpace {
+  x: number; // left boundary
+  y: number; // bottom boundary
+  z: number; // front boundary (smallest z = deepest into truck)
+  w: number; // extent along x-axis (width)
+  h: number; // extent along y-axis (height)
+  d: number; // extent along z-axis (depth)
 }
 
 interface PackUnit {
@@ -110,7 +112,7 @@ function fitsInTruck(
   );
 }
 
-// Strict 3D AABB overlap (touching faces is fine).
+// Strict 3D AABB overlap (touching faces = no overlap).
 function collidesWith(
   x: number,
   y: number,
@@ -132,19 +134,15 @@ function collidesWith(
   return false;
 }
 
-// ----- Slide refinement (paper's "iterate box into DBL position") ------------
+// ----- Slide refinement ------------------------------------------------------
 //
-// Paper Sect. 3: "An object is moved to the deepest available position
-// (smallest z value) in the layout, and then as far as possible to the
-// bottom (smallest y value) and then as far as possible left (smallest
-// x value)."
+// Paper Section 3: move object to the deepest available position (smallest z),
+// then as far as possible to the bottom (smallest y), then as far left
+// (smallest x). Iterate all three axes until no axis can be moved further,
+// because reducing one axis can reopen movement along another.
 //
-// Iteration matters: reducing y can sometimes open up a new chance to
-// reduce z (and so on), so we loop until no axis can be moved further.
-//
-// Step granularity: paper doesn't specify. We use 1 cm steps — pragmatic
-// trade-off between precision and runtime. A continuous slide (jump to
-// next collision boundary) would be exact but more complex to implement.
+// Step size: 1 cm — pragmatic trade-off between precision and runtime.
+// The paper does not specify a step size.
 function slideDBL(
   startX: number,
   startY: number,
@@ -161,47 +159,48 @@ function slideDBL(
     y = startY,
     z = startZ;
   let moved = true;
+
   while (moved) {
     moved = false;
 
-    // Slide toward smaller z (deepest direction)
+    // Slide toward smaller z (deepest)
     while (z - SLIDE_STEP_CM >= -EPS) {
-      const newZ = z - SLIDE_STEP_CM;
+      const nz = z - SLIDE_STEP_CM;
       if (
-        fitsInTruck(x, y, newZ, w, h, d, truckW, truckH, truckL) &&
-        !collidesWith(x, y, newZ, w, h, d, placed)
+        fitsInTruck(x, y, nz, w, h, d, truckW, truckH, truckL) &&
+        !collidesWith(x, y, nz, w, h, d, placed)
       ) {
-        z = newZ;
+        z = nz;
         moved = true;
       } else break;
     }
 
     // Slide toward smaller y (bottom)
     while (y - SLIDE_STEP_CM >= -EPS) {
-      const newY = y - SLIDE_STEP_CM;
+      const ny = y - SLIDE_STEP_CM;
       if (
-        fitsInTruck(x, newY, z, w, h, d, truckW, truckH, truckL) &&
-        !collidesWith(x, newY, z, w, h, d, placed)
+        fitsInTruck(x, ny, z, w, h, d, truckW, truckH, truckL) &&
+        !collidesWith(x, ny, z, w, h, d, placed)
       ) {
-        y = newY;
+        y = ny;
         moved = true;
       } else break;
     }
 
     // Slide toward smaller x (left)
     while (x - SLIDE_STEP_CM >= -EPS) {
-      const newX = x - SLIDE_STEP_CM;
+      const nx = x - SLIDE_STEP_CM;
       if (
-        fitsInTruck(newX, y, z, w, h, d, truckW, truckH, truckL) &&
-        !collidesWith(newX, y, z, w, h, d, placed)
+        fitsInTruck(nx, y, z, w, h, d, truckW, truckH, truckL) &&
+        !collidesWith(nx, y, z, w, h, d, placed)
       ) {
-        x = newX;
+        x = nx;
         moved = true;
       } else break;
     }
   }
 
-  // Snap to grid origin (clean up float dust from cm steps)
+  // Snap float dust to zero
   if (Math.abs(x) < EPS) x = 0;
   if (Math.abs(y) < EPS) y = 0;
   if (Math.abs(z) < EPS) z = 0;
@@ -209,83 +208,157 @@ function slideDBL(
   return { x, y, z };
 }
 
-// ----- Corner mechanics ------------------------------------------------------
+// ----- DBL comparator for empty spaces ---------------------------------------
 //
-// After placing a unit at (x, y, z) with dims (w, h, d), three new corner
-// points are generated:
-//     (x + w, y, z)   — to the right
-//     (x, y + h, z)   — on top
-//     (x, y, z + d)   — behind
-// "False corners" are pruned using the de Castro Silva 2003 rule: corner
-// b is hidden by corner a if a and b share two coordinates and a's third
-// axis value is strictly smaller (a sits "in front of" b along that axis,
-// making b unreachable). This is the paper-correct filter from the 3D-BPP
-// literature, identical to what greedy-search uses — keeps both algorithms
-// architecturally consistent.
-function updateCorners(
-  newlyPlaced: PlacedUnit,
-  existing: CornerPoint[],
-): CornerPoint[] {
-  const fresh: CornerPoint[] = [
-    {
-      x_coordinate: newlyPlaced.x_coordinate + newlyPlaced.width_cm,
-      y_coordinate: newlyPlaced.y_coordinate,
-      z_coordinate: newlyPlaced.z_coordinate,
-    },
-    {
-      x_coordinate: newlyPlaced.x_coordinate,
-      y_coordinate: newlyPlaced.y_coordinate + newlyPlaced.height_cm,
-      z_coordinate: newlyPlaced.z_coordinate,
-    },
-    {
-      x_coordinate: newlyPlaced.x_coordinate,
-      y_coordinate: newlyPlaced.y_coordinate,
-      z_coordinate: newlyPlaced.z_coordinate + newlyPlaced.length_cm,
-    },
-  ];
-  const all = [...existing, ...fresh];
-  return all.filter(
-    (b) =>
-      !all.some(
-        (a) =>
-          a !== b &&
-          ((a.x_coordinate === b.x_coordinate &&
-            a.y_coordinate === b.y_coordinate &&
-            a.z_coordinate < b.z_coordinate) ||
-            (a.x_coordinate === b.x_coordinate &&
-              a.z_coordinate === b.z_coordinate &&
-              a.y_coordinate < b.y_coordinate) ||
-            (a.y_coordinate === b.y_coordinate &&
-              a.z_coordinate === b.z_coordinate &&
-              a.x_coordinate < b.x_coordinate)),
-      ),
+// Sort by z ascending (deepest first), then y ascending (bottom first),
+// then x ascending (left first). This ensures the algorithm always tries
+// the most deep-bottom-left available space first.
+function dblCompare(a: EmptySpace, b: EmptySpace): number {
+  if (Math.abs(a.z - b.z) > EPS) return a.z - b.z;
+  if (Math.abs(a.y - b.y) > EPS) return a.y - b.y;
+  return a.x - b.x;
+}
+
+// ----- Empty space management ------------------------------------------------
+
+// True if the placed item's volume strictly overlaps with the space.
+function overlapsSpace(
+  px: number,
+  py: number,
+  pz: number,
+  pw: number,
+  ph: number,
+  pd: number,
+  s: EmptySpace,
+): boolean {
+  return (
+    px + pw > s.x + EPS &&
+    px < s.x + s.w - EPS &&
+    py + ph > s.y + EPS &&
+    py < s.y + s.h - EPS &&
+    pz + pd > s.z + EPS &&
+    pz < s.z + s.d - EPS
   );
 }
 
-// ----- DBL ordering ----------------------------------------------------------
+// After placing an item at (px, py, pz) with dims (pw, ph, pd):
+//   1. For each empty space that overlaps the item, split it into up to 6
+//      axis-aligned sub-spaces along the item's six faces.
+//   2. Non-overlapping spaces are kept intact.
+//   3. Dominated spaces (fully contained within another space) are pruned.
 //
-// Paper Sect. 3 + Alg. 1 final step: "sort list of positions in deepest
-// bottom left order" → smallest z first, then smallest y, then smallest x.
-function dblCompare(a: CornerPoint, b: CornerPoint): number {
-  if (a.z_coordinate !== b.z_coordinate) return a.z_coordinate - b.z_coordinate;
-  if (a.y_coordinate !== b.y_coordinate) return a.y_coordinate - b.y_coordinate;
-  return a.x_coordinate - b.x_coordinate;
+// The 6-split strategy produces overlapping sub-spaces by design — this
+// is intentional in the maximal empty space representation, as overlapping
+// regions represent different packing possibilities along each axis.
+function updateEmptySpaces(
+  spaces: EmptySpace[],
+  px: number,
+  py: number,
+  pz: number,
+  pw: number,
+  ph: number,
+  pd: number,
+): EmptySpace[] {
+  const next: EmptySpace[] = [];
+
+  for (const s of spaces) {
+    if (!overlapsSpace(px, py, pz, pw, ph, pd, s)) {
+      // No overlap — space is untouched
+      next.push(s);
+      continue;
+    }
+
+    // Space overlaps with placed item — generate sub-spaces on each side.
+    // Only add sub-spaces with positive volume in all dimensions.
+
+    // Left of item (x-axis)
+    if (px - s.x > EPS)
+      next.push({ x: s.x, y: s.y, z: s.z, w: px - s.x, h: s.h, d: s.d });
+
+    // Right of item (x-axis)
+    if (s.x + s.w - (px + pw) > EPS)
+      next.push({
+        x: px + pw,
+        y: s.y,
+        z: s.z,
+        w: s.x + s.w - (px + pw),
+        h: s.h,
+        d: s.d,
+      });
+
+    // Below item (y-axis)
+    if (py - s.y > EPS)
+      next.push({ x: s.x, y: s.y, z: s.z, w: s.w, h: py - s.y, d: s.d });
+
+    // Above item (y-axis)
+    if (s.y + s.h - (py + ph) > EPS)
+      next.push({
+        x: s.x,
+        y: py + ph,
+        z: s.z,
+        w: s.w,
+        h: s.y + s.h - (py + ph),
+        d: s.d,
+      });
+
+    // In front of item (z-axis, smaller z = closer to door)
+    if (pz - s.z > EPS)
+      next.push({ x: s.x, y: s.y, z: s.z, w: s.w, h: s.h, d: pz - s.z });
+
+    // Behind item (z-axis, larger z = deeper into truck)
+    if (s.z + s.d - (pz + pd) > EPS)
+      next.push({
+        x: s.x,
+        y: s.y,
+        z: pz + pd,
+        w: s.w,
+        h: s.h,
+        d: s.z + s.d - (pz + pd),
+      });
+  }
+
+  return removeDominated(next);
 }
 
-// =============================================================================
-// Main entry point
-// =============================================================================
-// =============================================================================
-// Main entry point
-// =============================================================================
-//
-// Karabulut & İnceoğlu 2004 §3, Algorithm 1. The algorithm packs into a
-// single bin starting from an empty list of corners (just the truck origin).
-//
-// Multi-stop usage: the orchestrator wraps this with truck partitioning
-// (each stop gets a sub-truck of allocated depth). From this function's
-// perspective, every call is a single-stop run on an empty truck — no
-// awareness of routing, stops, or LIFO. The algorithm stays paper-faithful.
+// Remove dominated spaces.
+// Space A is dominated by space B if B fully contains A (B's bounds are a
+// superset of A's bounds) and B is strictly larger in at least one dimension.
+// A dominated space is redundant: any item that fits in A also fits in B,
+// and B's DBL corner is at least as good.
+function removeDominated(spaces: EmptySpace[]): EmptySpace[] {
+  return spaces.filter((a, i) => {
+    for (let j = 0; j < spaces.length; j++) {
+      if (i === j) continue;
+      const b = spaces[j];
+
+      // Check if b fully contains a
+      const bContainsA =
+        b.x <= a.x + EPS &&
+        b.y <= a.y + EPS &&
+        b.z <= a.z + EPS &&
+        b.x + b.w >= a.x + a.w - EPS &&
+        b.y + b.h >= a.y + a.h - EPS &&
+        b.z + b.d >= a.z + a.d - EPS;
+
+      if (!bContainsA) continue;
+
+      // b contains a — remove a only if b is strictly larger (not identical)
+      const bIsStrictlyLarger =
+        b.x < a.x - EPS ||
+        b.y < a.y - EPS ||
+        b.z < a.z - EPS ||
+        b.x + b.w > a.x + a.w + EPS ||
+        b.y + b.h > a.y + a.h + EPS ||
+        b.z + b.d > a.z + a.d + EPS;
+
+      if (bIsStrictlyLarger) return false; // a is dominated, discard
+    }
+    return true;
+  });
+}
+
+// ----- Main entry point -------------------------------------------------------
+
 export function bottomLeftFill(items: ShipmentItems[], truck: Truck) {
   const truckW = Number(truck.width_cm);
   const truckH = Number(truck.height_cm);
@@ -301,10 +374,14 @@ export function bottomLeftFill(items: ShipmentItems[], truck: Truck) {
     stopIndex: (it as any).stopIndex ?? 0,
   }));
 
+  // ADAPTATION 1 — LIFO sort.
+  // Paper sorts by volume only. We sort by stopIndex DESC first so that
+  // items for later delivery stops are placed first (into the deeper part
+  // of the truck), then by volume DESC within the same stop.
   units.sort((a, b) => {
-    const stopDiff = b.stopIndex - a.stopIndex; // last stop first
+    const stopDiff = b.stopIndex - a.stopIndex;
     if (stopDiff !== 0) return stopDiff;
-    return volume(b) - volume(a); // volume within same stop
+    return volume(b) - volume(a);
   });
 
   if (units.length === 0) {
@@ -316,139 +393,119 @@ export function bottomLeftFill(items: ShipmentItems[], truck: Truck) {
     };
   }
 
-  let corners: CornerPoint[] = [
-    { x_coordinate: 0, y_coordinate: 0, z_coordinate: 0 },
+  // Initialize with one empty space: the entire truck.
+  // The truck's DBL corner is at origin (0, 0, 0).
+  let emptySpaces: EmptySpace[] = [
+    { x: 0, y: 0, z: 0, w: truckW, h: truckH, d: truckL },
   ];
 
   const placed: PlacedUnit[] = [];
   const unplaced: PackUnit[] = [];
 
   for (const u of units) {
-    corners.sort(dblCompare);
+    // Sort spaces by DBL order before each item placement.
+    // The algorithm always tries the deepest-bottom-left space first.
+    emptySpaces.sort(dblCompare);
 
-    // ← CHANGE: instead of committing to the first fitting corner and then
-    //   sliding, we now slide speculatively for each fitting corner and only
-    //   commit once the slid position passes the support check.
-    //   `chosenCorner` is tracked separately so it can be removed from the
-    //   corner list after committing (same as before, just deferred).
-    let finalPlacement: { x: number; y: number; z: number } | null = null; // ← CHANGE
-    let chosenCorner: CornerPoint | null = null; // ← CHANGE
+    let committed = false;
 
-    for (const c of corners) {
-      // (a) bounds — unchanged
+    for (const space of emptySpaces) {
+      // Check if item fits in this empty space.
+      // No rotation — paper §5 explicitly prohibits rotation.
       if (
-        !fitsInTruck(
-          c.x_coordinate,
-          c.y_coordinate,
-          c.z_coordinate,
-          u.width_cm,
-          u.height_cm,
-          u.length_cm,
-          truckW,
-          truckH,
-          truckL,
-        )
-      )
+        u.width_cm > space.w + EPS ||
+        u.height_cm > space.h + EPS ||
+        u.length_cm > space.d + EPS
+      ) {
         continue;
+      }
 
-      // (b) collision — unchanged
+      // Place item at the DBL corner of the space (space.x, space.y, space.z),
+      // then apply slide refinement to settle it into its final position.
+      // Sliding operates across the entire bin (not just within this space),
+      // so the final position may be outside the originating space's bounds.
+      const slid = slideDBL(
+        space.x,
+        space.y,
+        space.z,
+        u.width_cm,
+        u.height_cm,
+        u.length_cm,
+        placed,
+        truckW,
+        truckH,
+        truckL,
+      );
+
+      // ADAPTATION 2 — Support check at the final slid position.
+      // At least 75% of the item's base area must rest on the truck floor
+      // or on top faces of already-placed items.
       if (
-        collidesWith(
-          c.x_coordinate,
-          c.y_coordinate,
-          c.z_coordinate,
+        !isSufficientlySupported(
+          slid.x,
+          slid.y,
+          slid.z,
           u.width_cm,
-          u.height_cm,
-          u.length_cm,
+          u.length_cm, // depth axis — z in truck convention
           placed,
         )
-      )
-        continue;
+      ) {
+        continue; // try next space
+      }
 
-      // (c) slide to final DBL position — moved inside the loop       // ← CHANGE
-      const slid = slideDBL(
-        // ← CHANGE
-        c.x_coordinate, // ← CHANGE
-        c.y_coordinate, // ← CHANGE
-        c.z_coordinate, // ← CHANGE
-        u.width_cm, // ← CHANGE
-        u.height_cm, // ← CHANGE
-        u.length_cm, // ← CHANGE
-        placed, // ← CHANGE
-        truckW, // ← CHANGE
-        truckH, // ← CHANGE
-        truckL, // ← CHANGE
-      ); // ← CHANGE
+      // Commit placement.
+      const placedUnit: PlacedUnit = {
+        source: u.source,
+        x_coordinate: slid.x,
+        y_coordinate: slid.y,
+        z_coordinate: slid.z,
+        width_cm: u.width_cm,
+        height_cm: u.height_cm,
+        length_cm: u.length_cm,
+        weight_kg: u.weight_kg,
+      };
+      placed.push(placedUnit);
 
-      // (d) support at final slid position — not the corner           // ← ADD
-      //   slid.y === 0 → floor → isSufficientlySupported returns 1.0  // ← ADD
-      //   slid.y > 0   → rests on items below → check coverage        // ← ADD
-      if (
-        // ← ADD
-        !isSufficientlySupported(
-          // ← ADD
-          slid.x, // ← ADD
-          slid.y, // ← ADD
-          slid.z, // ← ADD
-          u.width_cm, // X                                           // ← ADD
-          u.length_cm, // Z — depth axis in OptiTruck convention      // ← ADD
-          placed, // ← ADD
-        ) // ← ADD
-      )
-        // ← ADD
-        continue; // try the next corner                               // ← ADD
+      // Update empty spaces based on the item's final position.
+      // Uses the slid position (not the space origin) because sliding
+      // may have moved the item outside the originating space.
+      emptySpaces = updateEmptySpaces(
+        emptySpaces,
+        slid.x,
+        slid.y,
+        slid.z,
+        u.width_cm,
+        u.height_cm,
+        u.length_cm,
+      );
 
-      // This corner + slide produces a supported placement — commit   // ← CHANGE
-      finalPlacement = slid; // ← CHANGE
-      chosenCorner = c; // ← CHANGE
-      break;
+      committed = true;
+      break; // move to the next item
     }
 
-    // ← CHANGE: use finalPlacement instead of the old chosenCorner coords
-    if (!finalPlacement || !chosenCorner) {
+    if (!committed) {
       unplaced.push(u);
-      continue;
     }
-
-    const placedUnit: PlacedUnit = {
-      source: u.source,
-      x_coordinate: finalPlacement.x, // ← CHANGE
-      y_coordinate: finalPlacement.y, // ← CHANGE
-      z_coordinate: finalPlacement.z, // ← CHANGE
-      width_cm: u.width_cm,
-      height_cm: u.height_cm,
-      length_cm: u.length_cm,
-      weight_kg: u.weight_kg,
-    };
-    placed.push(placedUnit);
-    corners = updateCorners(
-      placedUnit,
-      corners.filter((c) => c !== chosenCorner),
-    );
   }
 
-  // Result shaping — unchanged
-  const placedItems = placed.map((p) => ({
-    item: p.source,
-    x_coordinate: p.x_coordinate,
-    y_coordinate: p.y_coordinate,
-    z_coordinate: p.z_coordinate,
-    width_cm: p.width_cm,
-    height_cm: p.height_cm,
-    length_cm: p.length_cm,
-  }));
-
-  const unplacedItems = unplaced.map((u) => ({ item: u.source }));
-
-  const usedVol = placed.reduce((s, p) => s + volume(p), 0);
-  const pct = (usedVol / truckVolume) * 100;
-  const usedVolumePercent = Math.round(pct * 100) / 100;
-  const wastedVolumePercent = Math.round((100 - pct) * 100) / 100;
+  const usedVolume = placed.reduce(
+    (s, p) => s + p.width_cm * p.height_cm * p.length_cm,
+    0,
+  );
+  const usedVolumePercent = (usedVolume / truckVolume) * 100;
 
   return {
-    placedItems,
-    unplacedItems,
+    placedItems: placed.map((p) => ({
+      item: p.source,
+      x_coordinate: p.x_coordinate,
+      y_coordinate: p.y_coordinate,
+      z_coordinate: p.z_coordinate,
+      width_cm: p.width_cm,
+      height_cm: p.height_cm,
+      length_cm: p.length_cm,
+    })),
+    unplacedItems: unplaced.map((u) => ({ item: u.source })),
     usedVolumePercent,
-    wastedVolumePercent,
+    wastedVolumePercent: 100 - usedVolumePercent,
   };
 }
